@@ -1,0 +1,36 @@
+[package]
+name = "cch-rs"
+version = "0.1.0"
+edition = "2024"
+authors = ["wmsnp <contact@wmsnp.top>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wmsnp/cch-rs"
+readme = "README.md"
+description = "A fast and practical Customizable Contraction Hierarchy (CCH) routing engine for Rust with built-in graph partitioning and incremental updates."
+keywords = ["routing", "cch", "shortest-path", "graph", "navigation"]
+categories = ["algorithms", "data-structures", "science::geo"]
+
+[dependencies]
+arc-swap = "1"
+bytemuck = "1"
+metis-sys = "0.3"
+rayon = "1"
+rustc-hash = "2"
+
+[dev-dependencies]
+criterion = "0.8"
+ittapi = "0.5"
+petgraph = "0.8"
+rand = "0.10"
+rand_chacha = "0.10"
+
+[[bench]]
+name = "cch_bench"
+harness = false
+
+[profile.bench]
+debug = true
+strip = false
+opt-level = 3
+split-debuginfo = "packed"
+codegen-units = 1

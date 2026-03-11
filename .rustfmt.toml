@@ -1,0 +1,11 @@
+edition = "2024"
+fn_params_layout = "Compressed"
+match_block_trailing_comma = true
+newline_style = "Unix"
+max_width = 200
+use_field_init_shorthand = true
+use_try_shorthand = true
+fn_single_line = true
+where_single_line = true
+imports_granularity = "Module"
+group_imports = "StdExternalCrate"
