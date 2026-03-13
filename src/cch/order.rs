@@ -1,3 +1,12 @@
+//! Node ordering strategies for graph contraction.
+//!
+//! To achieve optimal query performance, the graph must be contracted in an order that
+//! minimizes the introduction of new shortcut edges and keeps the elimination tree shallow.
+//!
+//! This module leverages the METIS graph partitioning library via `metis_sys` to compute
+//! a Nested Dissection ordering. This produces significantly better contraction hierarchies
+//! than simple degree-based heuristics, especially for large, real-world road networks.
+
 use crate::cch::{Cch, CchGraph};
 
 impl Cch {
@@ -18,8 +27,7 @@ impl Cch {
         }
 
         xadj.push(0);
-        for u in 0..n {
-            let neighbors = &mut temp_adj[u];
+        for neighbors in temp_adj.iter_mut().take(n) {
             neighbors.sort_unstable();
             neighbors.dedup();
             for &mut v in neighbors {

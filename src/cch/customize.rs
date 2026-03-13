@@ -1,3 +1,13 @@
+//! Parallelized metric customization phase.
+//!
+//! Customization is the "C" in CCH. Once the structural topology is built, this module
+//! takes a specific set of edge weights (e.g., travel times for a specific vehicle profile)
+//! and propagates them through the shortcut edges.
+//!
+//! This phase is heavily optimized and parallelized using `rayon`. It utilizes a lock-free
+//! approach with atomic spin-locks (`AtomicBool`) and thread-local workspaces to evaluate
+//! the elimination tree levels concurrently.
+
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -7,7 +17,7 @@ use crate::cch::contract::Topology;
 use crate::cch::{Cch, CchGraph};
 
 thread_local! {
-    static WORKSPACE: RefCell<Vec<WeightPair>> = RefCell::new(Vec::new());
+    static WORKSPACE: RefCell<Vec<WeightPair>> = const { RefCell::new(Vec::new()) };
 }
 
 #[repr(C)]
@@ -31,7 +41,7 @@ pub struct WeightMap {
 }
 
 impl WeightMap {
-    pub fn build<G: CchGraph>(graph: &G, ranks: &Vec<u32>, topology: &Topology) -> Self {
+    pub fn build<G: CchGraph>(graph: &G, ranks: &[u32], topology: &Topology) -> Self {
         let (mut forward_map, mut backward_map) = (vec![u32::MAX; graph.num_edges()], vec![u32::MAX; graph.num_edges()]);
         (0..graph.num_nodes() as u32).for_each(|u| {
             let u_rank = ranks[u as usize];
@@ -131,7 +141,7 @@ impl Cch {
             unsafe {
                 let ws_ptr = ws.as_mut_ptr();
                 let u_rng = self.topology.get_range(u as usize);
-                u_rng.clone().into_iter().for_each(|i| *ws_ptr.add(self.topology.get_head(i)) = *w.get(i));
+                u_rng.clone().for_each(|i| *ws_ptr.add(self.topology.get_head(i)) = *w.get(i));
 
                 for e_uv in u_rng.clone() {
                     let v = self.topology.get_head(e_uv);
@@ -140,10 +150,8 @@ impl Cch {
                         continue;
                     }
 
-                    let v_idx = v as usize;
-
                     let mut backoff = 1;
-                    while locks[v_idx].compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                    while locks[v].compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
                         for _ in 0..backoff {
                             std::hint::spin_loop();
                         }
@@ -152,7 +160,7 @@ impl Cch {
                         }
                     }
 
-                    for e_vw in self.topology.get_range(v_idx) {
+                    for e_vw in self.topology.get_range(v) {
                         let w_node = self.topology.get_head(e_vw);
                         let uw_pair = *ws_ptr.add(w_node);
 
@@ -168,7 +176,7 @@ impl Cch {
                             (*target_m).down = u;
                         }
                     }
-                    locks[v_idx].store(false, Ordering::Release);
+                    locks[v].store(false, Ordering::Release);
                 }
                 u_rng.into_iter().for_each(|i| (*ws_ptr.add(self.topology.get_head(i))).reset());
             }

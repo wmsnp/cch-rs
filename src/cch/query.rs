@@ -1,4 +1,12 @@
-use std::u32;
+//! High-performance shortest path queries.
+//!
+//! This module implements the bidirectional Dijkstra search used to find the shortest path
+//! within the customized hierarchy.
+//!
+//! To achieve maximum throughput, the query state ([`Query`]) is stored in a thread-local
+//! variable (`QUERY_BUFFER`). It uses an `epoch` counter to implicitly clear the visited
+//! state between queries. This completely eliminates the need for dynamic memory allocation
+//! and `Vec` clearing during individual routing requests.
 
 use crate::cch::Cch;
 use crate::cch::customize::Weights;

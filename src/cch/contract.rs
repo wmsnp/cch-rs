@@ -1,3 +1,13 @@
+//! Structural graph contraction and elimination tree construction.
+//!
+//! This module performs the topology-only contraction phase. It determines which shortcut
+//! edges need to be added to the graph based on the node ordering.
+//!
+//! It features a standard parallelized `contract` method, as well as a highly optimized
+//! `recontract` method. The `recontract` method allows the engine to update the hierarchy
+//! when small structural changes occur (e.g., a road closure) without needing to recompute
+//! the entire graph from scratch.
+
 use std::ops::Range;
 
 use rayon::prelude::*;
@@ -38,13 +48,26 @@ impl Topology {
         }
         levels
     }
+    /// Finds the edge ID between two nodes.
+    ///
+    /// # Safety
+    /// The caller must ensure that `from` and `to` are valid rank indices
+    /// within the bounds of the hierarchy's topology.
     #[inline(always)]
     pub unsafe fn find_edge_id(&self, from: u32, to: u32) -> Option<u32> {
         let r = unsafe { self.get_range(from as usize) };
         self.head[r.clone()].binary_search(&to).ok().map(|idx| (r.start + idx) as u32)
     }
+    /// Returns the edge range for a given node.
+    ///
+    /// # Safety
+    /// `u` must be a valid node index within the range `0..num_nodes`.
     #[inline(always)]
     pub unsafe fn get_range(&self, u: usize) -> Range<usize> { unsafe { *self.first_out.get_unchecked(u) as usize..*self.first_out.get_unchecked(u + 1) as usize } }
+    /// Returns the head node of a specific edge.
+    ///
+    /// # Safety
+    /// `edge_id` must be a valid edge index within the range `0..num_edges`.
     #[inline(always)]
     pub unsafe fn get_head(&self, edge_id: usize) -> usize { unsafe { *self.head.get_unchecked(edge_id) as usize } }
 }
@@ -74,7 +97,7 @@ impl Cch {
 
         let mut up_edges = vec![vec![]; n];
         for u in 0..n {
-            let u_r = ranks[u as usize];
+            let u_r = ranks[u];
             for v in graph.neighbors(u as u32) {
                 let v_r = ranks[v as usize];
                 if u_r < v_r {

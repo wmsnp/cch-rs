@@ -1,3 +1,15 @@
+//! Core engine and orchestration for Customizable Contraction Hierarchies.
+//!
+//! This module provides the primary entry point, [`CchEngine`], which manages the lifecycle
+//! of the routing data. It heavily relies on lock-free concurrency (`arc_swap`) to allow
+//! background threads to push live traffic updates (weights) or structural changes (topology)
+//! while read-heavy worker threads continue executing queries uninterrupted.
+//!
+//! # Key Traits
+//! * [`CchGraph`]: Must be implemented by your base graph representation to provide basic
+//!   topology and iteration capabilities.
+//! * [`ProfileId`]: A marker trait for differentiating routing profiles (e.g., Car, Bike).
+
 use std::cell::RefCell;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -15,10 +27,10 @@ pub mod order;
 pub mod path;
 pub mod query;
 
-pub mod prelude {
-    pub use super::{Cch, CchEngine, CchGraph, EngineData, PathResult, ProfileData, ProfileId};
-}
-
+/// A marker trait for differentiating routing profiles (e.g., Car, Bike, Pedestrian).
+///
+/// Types implementing this trait are used as keys in the engine to concurrently
+/// manage and query multiple sets of metric weights over the same underlying topology.
 pub trait ProfileId: Eq + Hash + Copy + Send + Sync + 'static {}
 impl<T: Eq + Hash + Copy + Send + Sync + 'static> ProfileId for T {}
 
@@ -26,28 +38,45 @@ thread_local! {
     static QUERY_BUFFER: RefCell<Query> = RefCell::new(Query::new(0));
 }
 
+/// Represents the result of a successful shortest-path query.
 #[derive(Debug, Clone)]
 pub struct PathResult {
+    /// The total accumulated weight (distance/time) of the shortest path.
     pub distance: f32,
+    /// The sequence of original graph node IDs forming the shortest path.
     pub path: Vec<u32>,
 }
 
+/// The base graph representation required by the CCH engine.
+///
+/// This trait abstracts the underlying memory layout of your road network,
+/// providing the core structural queries needed to build the elimination tree.
 pub trait CchGraph {
+    /// Returns the total number of nodes in the graph.
     fn num_nodes(&self) -> usize;
+    /// Returns the total number of directed edges in the graph.
     fn num_edges(&self) -> usize;
 
+    /// Returns a slice representing the start indices of outgoing edges for each node.
+    /// Standard CSR (Compressed Sparse Row) format.
     fn first_out(&self) -> &[u32];
+    /// Returns a slice of target nodes corresponding to the edges.
     fn head(&self) -> &[u32];
 
+    /// The X-coordinate (longitude) of the given node.
     fn x(&self, node_id: u32) -> f32;
+    /// The Y-coordinate (latitude) of the given node.
     fn y(&self, node_id: u32) -> f32;
 
+    /// Returns the range of edge indices originating from node `u`.
     #[inline(always)]
     fn edge_indices(&self, u: usize) -> std::ops::Range<usize> {
         let start = self.first_out()[u] as usize;
         let end = self.first_out()[u + 1] as usize;
         start..end
     }
+
+    /// Returns an iterator over the target nodes of all outgoing edges from node `u`.
     #[inline(always)]
     fn neighbors(&self, u: u32) -> impl Iterator<Item = u32> + '_ {
         let range = self.edge_indices(u as usize);
@@ -55,23 +84,38 @@ pub trait CchGraph {
     }
 }
 
+/// The internal, immutable data state of the engine.
+///
+/// This is held behind an `ArcSwap` in [`CchEngine`] to facilitate zero-downtime updates.
 #[derive(Clone)]
 pub struct EngineData<P: ProfileId> {
+    /// The shared, metric-independent structural topology.
     pub cch: Arc<Cch>,
+    /// The customized metric data specific to each routing profile.
     pub profiles: FxHashMap<P, Arc<ProfileData>>,
 }
 
+/// The thread-safe, high-performance CCH routing engine.
+///
+/// This is the primary entry point for issuing queries and updating graph state.
+/// By utilizing `ArcSwap`, updates to traffic weights or topology occur in the
+/// background and are atomically swapped in, never blocking ongoing queries.
 #[derive(Clone)]
 pub struct CchEngine<P: ProfileId> {
+    /// Lock-free pointer to the current active routing state.
     pub data: Arc<ArcSwap<EngineData<P>>>,
 }
 
 impl<P: ProfileId> CchEngine<P> {
+    /// Bootstraps a new routing engine from a base graph and a set of initial profiles.
+    ///
+    /// This performs the initial Nested Dissection ordering, topology contraction,
+    /// and heavily parallelized metric customization for all provided profiles.
     pub fn new<'a, G: CchGraph + Sync>(graph: &G, profile_weights: impl IntoIterator<Item = (&'a P, &'a Vec<f32>)>) -> Self {
         let cch = Arc::new(Cch::new(graph));
         let mut profiles = FxHashMap::default();
         for (pid, weights) in profile_weights {
-            let (w, s) = cch.customize(&cch.weight_map, &cch.scheduler, &weights);
+            let (w, s) = cch.customize(&cch.weight_map, &cch.scheduler, weights);
             profiles.insert(*pid, Arc::new(ProfileData { weights: w, shortcuts: s }));
         }
         Self {
@@ -79,6 +123,11 @@ impl<P: ProfileId> CchEngine<P> {
         }
     }
 
+    /// Performs a zero-downtime update of the edge weights for a specific profile (e.g., live traffic).
+    ///
+    /// This triggers the parallel Customization phase for the new weights and atomically
+    /// replaces the profile's routing data. Existing queries continue using the old weights
+    /// until the swap is complete.
     pub fn update_weights(&self, profile_id: P, new_weights: &[f32]) {
         let current = self.data.load();
         let (weights, shortcuts) = current.cch.customize(&current.cch.weight_map, &current.cch.scheduler, new_weights);
@@ -90,6 +139,11 @@ impl<P: ProfileId> CchEngine<P> {
         }));
     }
 
+    /// Performs a partial structural update to the elimination tree (e.g., minor road closures).
+    ///
+    /// Instead of rebuilding the entire graph from scratch, this identifies the affected
+    /// branches of the elimination tree and only recontracts the modified segments.
+    /// It then re-customizes the metrics and hot-swaps the active state.
     pub fn update_topology<G: CchGraph + Sync>(&self, graph: &G, modified_old_nodes: &[u32], new_nodes: &[u32], profile_weights: &FxHashMap<P, Vec<f32>>) {
         let current = self.data.load();
         let mut new_cch_inner = (*current.cch).clone();
@@ -102,7 +156,7 @@ impl<P: ProfileId> CchEngine<P> {
         new_cch_inner.topology = new_topology;
 
         let cch = Arc::new(new_cch_inner);
-        let mut profiles = FxHashMap::with_capacity_and_hasher(profile_weights.len(), FxBuildHasher::default());
+        let mut profiles = FxHashMap::with_capacity_and_hasher(profile_weights.len(), FxBuildHasher);
 
         for (pid, weights) in profile_weights {
             let (w, s) = cch.customize(&cch.weight_map, &cch.scheduler, weights);
@@ -112,11 +166,21 @@ impl<P: ProfileId> CchEngine<P> {
         self.data.store(Arc::new(EngineData { cch, profiles }));
     }
 
+    /// Triggers a complete rebuild of the underlying topology and metric data.
+    ///
+    /// This behaves exactly like `new()`, but atomically swaps the newly built engine state
+    /// into the current instance.
     pub fn rebuild_topology<G: CchGraph + Sync>(&self, graph: &G, profile_weights: &FxHashMap<P, Vec<f32>>) {
         let new_engine = Self::new(graph, profile_weights);
         self.data.store(new_engine.data.load_full());
     }
 
+    /// Executes a shortest-path query between a source and target node for the given profile.
+    ///
+    /// This method leverages thread-local storage to ensure zero dynamic memory allocation
+    /// during the query. It evaluates a bidirectional Dijkstra search over the shortcut hierarchy.
+    ///
+    /// Returns `None` if the profile doesn't exist or if no path can be found.
     pub fn query_path(&self, profile: P, from: u32, to: u32) -> Option<PathResult> {
         let current = self.data.load();
         let profile_data = current.profiles.get(&profile)?;
@@ -133,22 +197,38 @@ impl<P: ProfileId> CchEngine<P> {
     }
 }
 
+/// Profile-specific routing metrics resulting from the Customization phase.
 pub struct ProfileData {
+    /// The computed weights for both original and shortcut edges.
     pub weights: Weights,
+    /// Information required to unpack shortcut edges back into original graph node sequences.
     pub shortcuts: Shortcuts,
 }
 
+/// The profile-independent, structural core of the Contraction Hierarchy.
+///
+/// This maintains the node ordering, the elimination tree, and the mapping
+/// from the original graph's edges to the hierarchy's edges.
 #[derive(Clone)]
 pub struct Cch {
+    /// The structural contraction hierarchy containing forward and backward shortcut edges.
     pub topology: Topology,
+    /// Maps original edge indices to their corresponding location in the `Topology`.
     pub weight_map: WeightMap,
+    /// Grouped nodes mapped by tree depth, allowing safe parallelization during customization.
     pub scheduler: Vec<Vec<u32>>,
 
+    /// Maps original node IDs to their rank in the contraction order.
     pub ranks: Vec<u32>,
+    /// Maps ranks back to their original node IDs.
     pub order: Vec<u32>,
 }
 
 impl Cch {
+    /// Constructs a new structural hierarchy from a given graph.
+    ///
+    /// Computes the node contraction order via METIS, contracts the graph to build
+    /// the topology, and maps out the parallel scheduler.
     pub fn new<G: CchGraph + Sync>(graph: &G) -> Self {
         let ranks = Self::get_metis_order(graph);
 
@@ -170,6 +250,10 @@ impl Cch {
         }
     }
 
+    /// Incrementally updates the node order mapping when new nodes are added or modified.
+    ///
+    /// Returns the lowest rank affected by the changes, which serves as the starting
+    /// point for a partial topology `recontract`.
     pub fn update_order<G: CchGraph + Sync>(&mut self, graph: &G, modified_old_nodes: &[u32], new_nodes: &[u32]) -> u32 {
         let old_num = self.ranks.len();
         let new_num = graph.num_nodes();
@@ -194,11 +278,9 @@ impl Cch {
         min_dirty_rank
     }
 
-    pub fn get_order(&self) -> &[u32] {
-        &self.order
-    }
+    /// Returns the mapping from rank to original node ID.
+    pub fn get_order(&self) -> &[u32] { &self.order }
 
-    pub fn get_ranks(&self) -> &[u32] {
-        &self.ranks
-    }
+    /// Returns the mapping from original node ID to rank.
+    pub fn get_ranks(&self) -> &[u32] { &self.ranks }
 }

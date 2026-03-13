@@ -1,3 +1,9 @@
+//! Path extraction and shortcut unpacking.
+//!
+//! The query phase returns a path composed of shortcut edges in the contracted hierarchy.
+//! This module recursively unpacks those shortcuts using the `Shortcuts` data generated
+//! during the customization phase, yielding the final sequence of original graph nodes.
+
 use crate::cch::Cch;
 use crate::cch::customize::Shortcuts;
 use crate::cch::query::{Query, QueryResult, QuerySlot};

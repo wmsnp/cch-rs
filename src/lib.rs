@@ -1,3 +1,4 @@
 pub mod cch;
 
-pub use cch::prelude::*;
+#[doc(inline)]
+pub use crate::cch::{Cch, CchEngine, CchGraph, EngineData, PathResult, ProfileData, ProfileId};
