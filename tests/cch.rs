@@ -13,6 +13,10 @@ const NUM_TESTS: usize = 50;
 
 #[test]
 pub fn verify_cch_against_dijkstra() {
+    if !std::path::Path::new(GR_PATH).exists() || !std::path::Path::new(CO_PATH).exists() {
+        println!("cargo:warning=Test data not found at {}, {}. Skipping heavy test.", GR_PATH, CO_PATH);
+        return;
+    }
     let graph = loader::DimacsLoader::load_dimacs(GR_PATH, CO_PATH).expect("Failed to load data");
     let pet_graph = loader::DimacsLoader::to_petgraph(&graph);
     let mut profile_weights = FxHashMap::default();
@@ -44,6 +48,10 @@ pub fn verify_cch_against_dijkstra() {
 
 #[test]
 pub fn diagnostic_cch_flow() {
+    if !std::path::Path::new(GR_PATH).exists() || !std::path::Path::new(CO_PATH).exists() {
+        println!("cargo:warning=Test data not found at {}, {}. Skipping heavy test.", GR_PATH, CO_PATH);
+        return;
+    }
     let graph = loader::DimacsLoader::load_dimacs(GR_PATH, CO_PATH).expect("Failed to load data");
     let mut profile_weights = FxHashMap::default();
     profile_weights.insert(TEST_PROFILE, graph.weights.clone());

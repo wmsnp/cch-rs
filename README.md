@@ -65,9 +65,9 @@ fn main() {
 }
 ```
 
-## Performance
+## Performance and Testing
 
-Benchmarks run on a USA-road-t.COL graph (approx. 435k nodes, 1M edges).
+Benchmarks run on a `USA-road-t.COL` graph (approx. 435k nodes, 1M edges).
 
 - **Engine Initialization**: ~1.4s (includes METIS partitioning & full contraction)
 - **Shortest Path Query**: ~21 µs (orders of magnitude faster than Dijkstra)
@@ -75,6 +75,8 @@ Benchmarks run on a USA-road-t.COL graph (approx. 435k nodes, 1M edges).
 - **Incremental Topology Update**: ~87 ms (handle graph structural changes)
 
 `cch-rs` is designed to be competitive with state-of-the-art routing engines.
+
+The comprehensive road network tests require the DIMACS USA dataset. Please download it from [9th DIMACS Implementation Challenge - Shortest Paths](https://www.diag.uniroma1.it/challenge9/download.shtml) and place it in `tests/data/cch/` to run full tests and benchmarks.
 
 ## License
 
