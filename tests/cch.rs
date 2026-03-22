@@ -6,8 +6,8 @@ use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rustc_hash::FxHashMap;
 
-const GR_PATH: &str = "tests/data/cch/USA-road-t.COL.gr";
-const CO_PATH: &str = "tests/data/cch/USA-road-d.COL.co";
+const GR_PATH: &str = "tests/data/USA-road-t.COL.gr";
+const CO_PATH: &str = "tests/data/USA-road-d.COL.co";
 const TEST_PROFILE: u8 = 0;
 const NUM_TESTS: usize = 50;
 

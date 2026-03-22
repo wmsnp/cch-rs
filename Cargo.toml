@@ -9,6 +9,16 @@ readme = "README.md"
 description = "A fast and practical Customizable Contraction Hierarchy (CCH) routing engine for Rust with built-in graph partitioning and incremental updates."
 keywords = ["routing", "cch", "shortest-path", "graph", "navigation"]
 categories = ["algorithms", "data-structures", "science::geo"]
+include = [
+    "/src/**",
+    "/tests/cch.rs",
+    "/tests/loader.rs",
+    "/benches/cch_bench.rs",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-APACHE.txt",
+    "/LICENSE-MIT.txt",
+]
 
 [dependencies]
 arc-swap = "1"

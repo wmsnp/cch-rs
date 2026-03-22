@@ -26,8 +26,8 @@ The benchmark uses `METIS_NodeND` for ordering so initialization includes:
 
 ```powershell
 .\benches\routingkit\build\routingkit_cch_bench.exe `
-  --gr tests\data\cch\USA-road-t.COL.gr `
-  --co tests\data\cch\USA-road-d.COL.co
+  --gr tests\data\USA-road-t.COL.gr `
+  --co tests\data\USA-road-d.COL.co
 ```
 
 ## Options

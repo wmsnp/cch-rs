@@ -9,8 +9,8 @@ use rustc_hash::FxHashMap;
 
 use crate::loader::{DimacsGraph, DimacsLoader};
 
-const GR_PATH: &str = "tests/data/cch/USA-road-t.COL.gr";
-const CO_PATH: &str = "tests/data/cch/USA-road-d.COL.co";
+const GR_PATH: &str = "tests/data/USA-road-t.COL.gr";
+const CO_PATH: &str = "tests/data/USA-road-d.COL.co";
 const TEST_PROFILE: u8 = 0;
 
 pub fn bench_cch_pipeline(c: &mut Criterion) {

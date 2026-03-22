@@ -23,7 +23,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-cch-rs = "0.1.0"
+cch-rs = "0.2.0"
 ```
 
 *Note: This crate requires `metis-sys`, which depends on the METIS library.*
@@ -104,7 +104,7 @@ This avoids rebuilding the auxiliary reverse indices needed for incremental cust
 
 ## Performance and Testing
 
-Benchmarks below were run on `tests/data/cch/USA-road-t.COL.gr` + `USA-road-d.COL.co`
+Benchmarks below were run on `tests/data/USA-road-t.COL.gr` + `USA-road-d.COL.co`
 (435,666 nodes / 1,042,400 arcs).
 
 | Operation | `cch-rs` | `RoutingKit` | Notes |
@@ -117,10 +117,8 @@ Benchmarks below were run on `tests/data/cch/USA-road-t.COL.gr` + `USA-road-d.CO
 
 `cch-rs` numbers come from `cargo bench --bench cch_bench -- --noplot` using the
 Criterion point estimate. `RoutingKit` numbers come from
-`.\benches\routingkit\build\routingkit_cch_bench.exe --gr tests\data\cch\USA-road-t.COL.gr --co tests\data\cch\USA-road-d.COL.co`
+`.\benches\routingkit\build\routingkit_cch_bench.exe --gr tests\data\USA-road-t.COL.gr --co tests\data\USA-road-d.COL.co`
 using the reported `RESULT` averages.
-
-The comprehensive road network tests require the DIMACS USA dataset. Please download it from [9th DIMACS Implementation Challenge - Shortest Paths](https://www.diag.uniroma1.it/challenge9/download.shtml) and place it in `tests/data/cch/` to run full tests and benchmarks.
 
 ## License
 
