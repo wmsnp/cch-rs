@@ -1,6 +1,6 @@
 //! Path extraction and shortcut unpacking.
 //!
-//! The query phase returns a path composed of shortcut edges in the contracted hierarchy.
+//! The query phase returns a path composed of shortcut arcs in the contracted hierarchy.
 //! This module recursively unpacks those shortcuts using the `Shortcuts` data generated
 //! during the customization phase, yielding the final sequence of original graph nodes.
 
@@ -21,8 +21,8 @@ impl Cch {
 
     fn unpack_edge(&self, u: u32, v: u32, sc: &Shortcuts, out: &mut Vec<u32>) {
         let (low, high) = if u < v { (u, v) } else { (v, u) };
-        let edge_id = unsafe { self.topology.find_edge_id(low, high).expect("CCH Edge must exist") as usize };
-        let mid = if u < v { sc.middles[edge_id].up } else { sc.middles[edge_id].down };
+        let arc_id = unsafe { self.topology.find_edge_id(low, high).expect("CCH arc must exist") as usize };
+        let mid = if u < v { sc.middles[arc_id].up } else { sc.middles[arc_id].down };
         if mid != u32::MAX {
             self.unpack_edge(u, mid, sc, out);
             self.unpack_edge(mid, v, sc, out);

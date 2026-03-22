@@ -1,9 +1,8 @@
 //! Core engine and orchestration for Customizable Contraction Hierarchies.
 //!
 //! This module provides the primary entry point, [`CchEngine`], which manages the lifecycle
-//! of the routing data. It heavily relies on lock-free concurrency (`arc_swap`) to allow
-//! background threads to push live traffic updates (weights) or structural changes (topology)
-//! while read-heavy worker threads continue executing queries uninterrupted.
+//! of the routing data. It uses atomic swaps for topology updates and per-profile locks for
+//! metric updates, allowing weight changes without cloning the whole metric snapshot.
 //!
 //! # Key Traits
 //! * [`CchGraph`]: Must be implemented by your base graph representation to provide basic
@@ -12,13 +11,14 @@
 
 use std::cell::RefCell;
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
+use parking_lot::RwLock;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::cch::contract::Topology;
-use crate::cch::customize::{Shortcuts, WeightMap, Weights};
+use crate::cch::customize::{PartialUpdateContext, Shortcuts, WeightMap, Weights};
 use crate::cch::query::Query;
 
 pub mod contract;
@@ -84,22 +84,23 @@ pub trait CchGraph {
     }
 }
 
-/// The internal, immutable data state of the engine.
+/// The internal shared data state of the engine.
 ///
-/// This is held behind an `ArcSwap` in [`CchEngine`] to facilitate zero-downtime updates.
-#[derive(Clone)]
+/// This is held behind an `ArcSwap` in [`CchEngine`] so topology rebuilds can be published atomically.
 pub struct EngineData<P: ProfileId> {
     /// The shared, metric-independent structural topology.
     pub cch: Arc<Cch>,
     /// The customized metric data specific to each routing profile.
-    pub profiles: FxHashMap<P, Arc<ProfileData>>,
+    pub profiles: FxHashMap<P, Arc<RwLock<ProfileData>>>,
+    /// Lazily initialized auxiliary indices used to accelerate repeated partial metric updates.
+    pub update_ctx: OnceLock<Arc<PartialUpdateContext>>,
 }
 
 /// The thread-safe, high-performance CCH routing engine.
 ///
 /// This is the primary entry point for issuing queries and updating graph state.
-/// By utilizing `ArcSwap`, updates to traffic weights or topology occur in the
-/// background and are atomically swapped in, never blocking ongoing queries.
+/// By utilizing `ArcSwap`, topology updates are atomically swapped in. Metric updates mutate
+/// the affected profile in place behind a read-write lock, so queries to that profile may wait briefly.
 #[derive(Clone)]
 pub struct CchEngine<P: ProfileId> {
     /// Lock-free pointer to the current active routing state.
@@ -116,27 +117,55 @@ impl<P: ProfileId> CchEngine<P> {
         let mut profiles = FxHashMap::default();
         for (pid, weights) in profile_weights {
             let (w, s) = cch.customize(&cch.weight_map, &cch.scheduler, weights);
-            profiles.insert(*pid, Arc::new(ProfileData { weights: w, shortcuts: s }));
+            profiles.insert(
+                *pid,
+                Arc::new(RwLock::new(ProfileData {
+                    input_weights: weights.clone(),
+                    weights: w,
+                    shortcuts: s,
+                })),
+            );
         }
         Self {
-            data: Arc::new(ArcSwap::from_pointee(EngineData { cch, profiles })),
+            data: Arc::new(ArcSwap::from_pointee(EngineData {
+                cch,
+                profiles,
+                update_ctx: OnceLock::new(),
+            })),
         }
     }
 
     /// Performs a zero-downtime update of the edge weights for a specific profile (e.g., live traffic).
     ///
-    /// This triggers the parallel Customization phase for the new weights and atomically
-    /// replaces the profile's routing data. Existing queries continue using the old weights
-    /// until the swap is complete.
+    /// This triggers the parallel Customization phase for the new weights and updates the
+    /// profile in place. Queries to the same profile will wait on the profile lock.
     pub fn update_weights(&self, profile_id: P, new_weights: &[f32]) {
         let current = self.data.load();
-        let (weights, shortcuts) = current.cch.customize(&current.cch.weight_map, &current.cch.scheduler, new_weights);
-        let mut new_profiles = current.profiles.clone();
-        new_profiles.insert(profile_id, Arc::new(ProfileData { weights, shortcuts }));
-        self.data.store(Arc::new(EngineData {
-            cch: Arc::clone(&current.cch),
-            profiles: new_profiles,
-        }));
+        let Some(profile) = current.profiles.get(&profile_id) else {
+            return;
+        };
+        let mut profile = profile.write();
+        current.cch.recustomize_profile(&mut profile, new_weights);
+    }
+
+    /// Performs an incremental metric update for an existing profile.
+    ///
+    /// `updates` contains `(original_edge_index, new_weight)` pairs in the base graph's CSR edge order.
+    /// The engine only recomputes the affected hierarchy arcs and their dependents.
+    pub fn update_weights_partial(&self, profile_id: P, updates: &[(usize, f32)]) {
+        if updates.is_empty() {
+            return;
+        }
+
+        let current = self.data.load();
+        let Some(profile) = current.profiles.get(&profile_id) else {
+            return;
+        };
+        let update_ctx = current.update_ctx.get_or_init(|| Arc::new(current.cch.build_partial_update_context())).clone();
+
+        let mut profile = profile.write();
+        let ProfileData { input_weights, weights, shortcuts } = &mut *profile;
+        current.cch.customize_partial(&current.cch.weight_map, update_ctx.as_ref(), input_weights, weights, shortcuts, updates);
     }
 
     /// Performs a partial structural update to the elimination tree (e.g., minor road closures).
@@ -160,10 +189,22 @@ impl<P: ProfileId> CchEngine<P> {
 
         for (pid, weights) in profile_weights {
             let (w, s) = cch.customize(&cch.weight_map, &cch.scheduler, weights);
-            profiles.insert(*pid, Arc::new(ProfileData { weights: w, shortcuts: s }));
+            profiles.insert(
+                *pid,
+                Arc::new(RwLock::new(ProfileData {
+                    input_weights: weights.clone(),
+                    weights: w,
+                    shortcuts: s,
+                })),
+            );
         }
 
-        self.data.store(Arc::new(EngineData { cch, profiles }));
+        let update_ctx = OnceLock::new();
+        if current.update_ctx.get().is_some() {
+            let _ = update_ctx.set(Arc::new(cch.build_partial_update_context()));
+        }
+
+        self.data.store(Arc::new(EngineData { cch, profiles, update_ctx }));
     }
 
     /// Triggers a complete rebuild of the underlying topology and metric data.
@@ -171,8 +212,13 @@ impl<P: ProfileId> CchEngine<P> {
     /// This behaves exactly like `new()`, but atomically swaps the newly built engine state
     /// into the current instance.
     pub fn rebuild_topology<G: CchGraph + Sync>(&self, graph: &G, profile_weights: &FxHashMap<P, Vec<f32>>) {
+        let current = self.data.load();
         let new_engine = Self::new(graph, profile_weights);
-        self.data.store(new_engine.data.load_full());
+        let next = new_engine.data.load_full();
+        if current.update_ctx.get().is_some() {
+            let _ = next.update_ctx.set(Arc::new(next.cch.build_partial_update_context()));
+        }
+        self.data.store(next);
     }
 
     /// Executes a shortest-path query between a source and target node for the given profile.
@@ -190,6 +236,7 @@ impl<P: ProfileId> CchEngine<P> {
             if server.fw.len() < num_nodes {
                 *server = Query::new(num_nodes);
             }
+            let profile_data = profile_data.read();
             let result = current.cch.query(&mut server, &profile_data.weights, from, to)?;
             let path = current.cch.query_path(&server, &profile_data.shortcuts, &result);
             Some(PathResult { distance: result.distance, path })
@@ -198,22 +245,25 @@ impl<P: ProfileId> CchEngine<P> {
 }
 
 /// Profile-specific routing metrics resulting from the Customization phase.
+#[derive(Clone)]
 pub struct ProfileData {
-    /// The computed weights for both original and shortcut edges.
+    /// The input weight vector in the base graph's CSR edge order.
+    pub input_weights: Vec<f32>,
+    /// The computed weights for the hierarchy arcs.
     pub weights: Weights,
-    /// Information required to unpack shortcut edges back into original graph node sequences.
+    /// Witness nodes required to unpack shortcut arcs back into original graph node sequences.
     pub shortcuts: Shortcuts,
 }
 
 /// The profile-independent, structural core of the Contraction Hierarchy.
 ///
 /// This maintains the node ordering, the elimination tree, and the mapping
-/// from the original graph's edges to the hierarchy's edges.
+/// from the original graph's edges to the hierarchy's arcs.
 #[derive(Clone)]
 pub struct Cch {
-    /// The structural contraction hierarchy containing forward and backward shortcut edges.
+    /// The structural contraction hierarchy containing forward and backward shortcut arcs.
     pub topology: Topology,
-    /// Maps original edge indices to their corresponding location in the `Topology`.
+    /// Maps original edge indices to their corresponding arc in the `Topology`.
     pub weight_map: WeightMap,
     /// Grouped nodes mapped by tree depth, allowing safe parallelization during customization.
     pub scheduler: Vec<Vec<u32>>,
@@ -248,6 +298,39 @@ impl Cch {
             ranks,
             order,
         }
+    }
+
+    /// Builds a reusable mutable profile for a fixed CCH topology.
+    ///
+    /// Unlike [`CchEngine`], this is intended for single-owner workflows such as
+    /// benchmarking or offline customization, where in-place updates are acceptable.
+    pub fn build_profile(&self, original_weights: &[f32]) -> ProfileData {
+        let (weights, shortcuts) = self.customize(&self.weight_map, &self.scheduler, original_weights);
+        ProfileData {
+            input_weights: original_weights.to_vec(),
+            weights,
+            shortcuts,
+        }
+    }
+
+    /// Re-customizes an owned profile in place, reusing its allocations.
+    pub fn recustomize_profile(&self, profile: &mut ProfileData, new_weights: &[f32]) {
+        profile.input_weights.clear();
+        profile.input_weights.extend_from_slice(new_weights);
+        let (weights, shortcuts) = self.customize(&self.weight_map, &self.scheduler, &profile.input_weights);
+        profile.weights = weights;
+        profile.shortcuts = shortcuts;
+    }
+
+    /// Applies a partial metric update to an owned profile in place.
+    pub fn customize_profile_partial(&self, profile: &mut ProfileData, updates: &[(usize, f32)]) {
+        let update_ctx = self.build_partial_update_context();
+        self.customize_profile_partial_with_context(profile, &update_ctx, updates);
+    }
+
+    /// Applies a partial metric update to an owned profile in place using a reusable context.
+    pub fn customize_profile_partial_with_context(&self, profile: &mut ProfileData, update_ctx: &PartialUpdateContext, updates: &[(usize, f32)]) {
+        self.customize_partial(&self.weight_map, update_ctx, &mut profile.input_weights, &mut profile.weights, &mut profile.shortcuts, updates);
     }
 
     /// Incrementally updates the node order mapping when new nodes are added or modified.

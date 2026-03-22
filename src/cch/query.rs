@@ -106,7 +106,7 @@ impl Cch {
 
             let mut curr = Some(f_r);
             while let Some(c) = curr {
-                curr = self.relax(c, &w.upward, fw_p, e);
+                curr = self.relax(c, &w.up, fw_p, e);
             }
 
             let (mut best_d, mut meeting, mut curr) = (f32::INFINITY, u32::MAX, Some(t_r));
@@ -116,7 +116,7 @@ impl Cch {
                     best_d = fs.dist + bs.dist;
                     meeting = c;
                 }
-                curr = self.relax(c, &w.downward, bw_p, e);
+                curr = self.relax(c, &w.down, bw_p, e);
             }
 
             (best_d < f32::INFINITY).then_some(QueryResult {

@@ -11,6 +11,57 @@ const CO_PATH: &str = "tests/data/cch/USA-road-d.COL.co";
 const TEST_PROFILE: u8 = 0;
 const NUM_TESTS: usize = 50;
 
+#[derive(Clone)]
+struct ToyGraph {
+    first_out: Vec<u32>,
+    head: Vec<u32>,
+    weights: Vec<f32>,
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+}
+
+impl CchGraph for ToyGraph {
+    fn num_nodes(&self) -> usize { self.first_out.len() - 1 }
+    fn num_edges(&self) -> usize { self.head.len() }
+    fn first_out(&self) -> &[u32] { &self.first_out }
+    fn head(&self) -> &[u32] { &self.head }
+    fn x(&self, node_id: u32) -> f32 { self.xs[node_id as usize] }
+    fn y(&self, node_id: u32) -> f32 { self.ys[node_id as usize] }
+}
+
+fn toy_graph() -> ToyGraph {
+    ToyGraph {
+        first_out: vec![0, 3, 6, 8, 10],
+        head: vec![1, 2, 3, 0, 2, 3, 1, 3, 0, 2],
+        weights: vec![1.0, 5.0, 12.0, 1.0, 1.0, 5.0, 1.0, 1.0, 12.0, 1.0],
+        xs: vec![0.0; 4],
+        ys: vec![0.0; 4],
+    }
+}
+
+fn toy_petgraph(graph: &ToyGraph, weights: &[f32]) -> petgraph::Graph<(), f32, petgraph::Directed> {
+    let mut g = petgraph::Graph::new();
+    let nodes: Vec<_> = (0..graph.num_nodes()).map(|_| g.add_node(())).collect();
+    for u in 0..graph.num_nodes() {
+        for edge_idx in graph.edge_indices(u) {
+            g.add_edge(nodes[u], nodes[graph.head[edge_idx] as usize], weights[edge_idx]);
+        }
+    }
+    g
+}
+
+fn path_weight<G: CchGraph>(graph: &G, weights: &[f32], path: &[u32]) -> f32 {
+    path.windows(2).fold(0.0, |acc, edge| {
+        let u = edge[0] as usize;
+        let v = edge[1];
+        let w = graph
+            .edge_indices(u)
+            .find_map(|edge_idx| (graph.head()[edge_idx] == v).then_some(weights[edge_idx]))
+            .expect("Path must follow original graph edges");
+        acc + w
+    })
+}
+
 #[test]
 pub fn verify_cch_against_dijkstra() {
     if !std::path::Path::new(GR_PATH).exists() || !std::path::Path::new(CO_PATH).exists() {
@@ -58,7 +109,7 @@ pub fn diagnostic_cch_flow() {
     let engine = CchEngine::new(&graph, &profile_weights);
     let data = engine.data.load();
     let cch = &data.cch;
-    let profile_data = data.profiles.get(&TEST_PROFILE).unwrap();
+    let profile_data = data.profiles.get(&TEST_PROFILE).unwrap().read();
     println!("Checking Rank/Order consistency...");
     for i in 0..graph.num_nodes() {
         let r = cch.ranks[i];
@@ -97,9 +148,9 @@ pub fn diagnostic_cch_flow() {
         match unsafe { cch.topology.find_edge_id(low, high) } {
             Some(edge_id) => {
                 let weight = if r_u < r_v {
-                    profile_data.weights.upward[edge_id as usize]
+                    profile_data.weights.up[edge_id as usize]
                 } else {
-                    profile_data.weights.downward[edge_id as usize]
+                    profile_data.weights.down[edge_id as usize]
                 };
                 if weight > dijkstra_dist {
                     println!("  Edge {}->{} (Rank {}->{}) has INF or WRONG weight in CCH!", u, v, r_u, r_v);
@@ -116,4 +167,53 @@ fn dijkstra_with_path(g: &petgraph::Graph<(), f32, petgraph::Directed>, start: p
     let res = petgraph::algo::dijkstra(g, start, Some(end), |e| *e.weight());
     let dist = *res.get(&end).unwrap();
     (dist, vec![])
+}
+
+#[test]
+fn partial_weight_update_matches_full_customization() {
+    let graph = toy_graph();
+    let mut profile_weights = FxHashMap::default();
+    profile_weights.insert(TEST_PROFILE, graph.weights.clone());
+
+    let partial_engine = CchEngine::new(&graph, &profile_weights);
+    let full_engine = CchEngine::new(&graph, &profile_weights);
+
+    let mut new_weights = graph.weights.clone();
+    new_weights[4] = 10.0;
+
+    partial_engine.update_weights_partial(TEST_PROFILE, &[(4, 10.0)]);
+    full_engine.update_weights(TEST_PROFILE, &new_weights);
+
+    let pet_graph = toy_petgraph(&graph, &new_weights);
+    for from in 0..graph.num_nodes() as u32 {
+        for to in 0..graph.num_nodes() as u32 {
+            if from == to {
+                continue;
+            }
+
+            let partial = partial_engine.query_path(TEST_PROFILE, from, to);
+            let full = full_engine.query_path(TEST_PROFILE, from, to);
+
+            let partial_dist = partial.as_ref().map(|r| r.distance).unwrap_or(f32::INFINITY);
+            let full_dist = full.as_ref().map(|r| r.distance).unwrap_or(f32::INFINITY);
+            assert!((partial_dist - full_dist).abs() < 1e-4, "Distance mismatch for {from}->{to}: partial={partial_dist}, full={full_dist}");
+
+            let start = pet_graph.node_indices().nth(from as usize).unwrap();
+            let end = pet_graph.node_indices().nth(to as usize).unwrap();
+            let dijkstra_dist = *dijkstra(&pet_graph, start, Some(end), |e| *e.weight()).get(&end).unwrap_or(&f32::INFINITY);
+            assert!(
+                (partial_dist - dijkstra_dist).abs() < 1e-4,
+                "Dijkstra mismatch for {from}->{to}: partial={partial_dist}, dijkstra={dijkstra_dist}"
+            );
+
+            if let Some(result) = partial {
+                let path_dist = path_weight(&graph, &new_weights, &result.path);
+                assert!(
+                    (path_dist - result.distance).abs() < 1e-4,
+                    "Path unpack mismatch for {from}->{to}: path={path_dist}, query={}",
+                    result.distance
+                );
+            }
+        }
+    }
 }

@@ -38,6 +38,9 @@ pub fn bench_cch_pipeline(c: &mut Criterion) {
     if let Some(w) = modified_weights.first_mut() {
         *w += 10.0;
     }
+    let update_edge = 0usize;
+    let base_weight = graph.weights[update_edge];
+
     group.bench_function("Update_Profile_Weights", |b| {
         ittapi::pause();
         ittapi::resume();
@@ -45,8 +48,21 @@ pub fn bench_cch_pipeline(c: &mut Criterion) {
         ittapi::pause();
     });
 
+    let partial_engine = CchEngine::new(&graph, &profile_weights);
+    partial_engine.update_weights_partial(TEST_PROFILE, &[(update_edge, base_weight + 10.0)]);
+    partial_engine.update_weights_partial(TEST_PROFILE, &[(update_edge, base_weight)]);
+    let mut partial_toggle = false;
+    group.bench_function("Update_Profile_Weights_Partial", |b| {
+        b.iter(|| {
+            partial_toggle = !partial_toggle;
+            let new_weight = if partial_toggle { base_weight + 10.0 } else { base_weight + 11.0 };
+            partial_engine.update_weights_partial(black_box(TEST_PROFILE), black_box(&[(update_edge, new_weight)]));
+        });
+    });
+
     let modified_old_nodes = vec![100, 500, 2000, 5000];
     let new_nodes: Vec<u32> = Vec::new();
+
     group.bench_function("Incremental_Topology_Update", |b| {
         b.iter(|| engine.update_topology(black_box(&graph), black_box(&modified_old_nodes), black_box(&new_nodes), black_box(profile_weights_ref)));
     });

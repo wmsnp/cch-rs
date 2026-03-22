@@ -1,6 +1,6 @@
 [package]
 name = "cch-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["wmsnp <contact@wmsnp.top>"]
 license = "MIT OR Apache-2.0"
@@ -14,6 +14,7 @@ categories = ["algorithms", "data-structures", "science::geo"]
 arc-swap = "1"
 bytemuck = "1"
 metis-sys = "0.3"
+parking_lot = "0.12"
 rayon = "1"
 rustc-hash = "2"
 
