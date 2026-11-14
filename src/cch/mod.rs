@@ -19,7 +19,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::cch::contract::Topology;
 use crate::cch::customize::{PartialUpdateContext, Shortcuts, WeightMap, Weights};
-use crate::cch::query::Query;
+use crate::cch::query::{Query, QueryResult};
 
 pub mod contract;
 pub mod customize;
@@ -175,16 +175,17 @@ impl<P: ProfileId> CchEngine<P> {
     /// It then re-customizes the metrics and hot-swaps the active state.
     pub fn update_topology<G: CchGraph + Sync>(&self, graph: &G, modified_old_nodes: &[u32], new_nodes: &[u32], profile_weights: &FxHashMap<P, Vec<f32>>) {
         let current = self.data.load();
-        let mut new_cch_inner = (*current.cch).clone();
-
-        let start_rank = new_cch_inner.update_order(graph, modified_old_nodes, new_nodes);
-        let new_topology = new_cch_inner.recontract(graph, start_rank, &current.cch.topology);
-
-        new_cch_inner.weight_map = WeightMap::build(graph, &new_cch_inner.ranks, &new_topology);
-        new_cch_inner.scheduler = new_topology.build_scheduler();
-        new_cch_inner.topology = new_topology;
-
-        let cch = Arc::new(new_cch_inner);
+        let mut ranks = current.cch.ranks.clone();
+        let mut order = current.cch.order.clone();
+        let start_rank = Cch::extend_order(&mut ranks, &mut order, graph.num_nodes(), modified_old_nodes, new_nodes);
+        let topology = Cch::contract_suffix(&ranks, graph, start_rank, &current.cch.topology);
+        let cch = Arc::new(Cch {
+            weight_map: WeightMap::build(graph, &ranks, &topology),
+            scheduler: topology.build_scheduler(),
+            topology,
+            ranks,
+            order,
+        });
         let mut profiles = FxHashMap::with_capacity_and_hasher(profile_weights.len(), FxBuildHasher);
 
         for (pid, weights) in profile_weights {
@@ -223,11 +224,21 @@ impl<P: ProfileId> CchEngine<P> {
 
     /// Executes a shortest-path query between a source and target node for the given profile.
     ///
-    /// This method leverages thread-local storage to ensure zero dynamic memory allocation
-    /// during the query. It evaluates a bidirectional Dijkstra search over the shortcut hierarchy.
+    /// Reuses thread-local search storage and allocates the returned, unpacked path.
     ///
     /// Returns `None` if the profile doesn't exist or if no path can be found.
     pub fn query_path(&self, profile: P, from: u32, to: u32) -> Option<PathResult> {
+        self.query_with(profile, from, to, |cch, profile, query, result| PathResult {
+            distance: result.distance,
+            path: cch.query_path(query, &profile.shortcuts, result),
+        })
+    }
+
+    /// Returns the shortest distance without allocating or unpacking a path.
+    /// Returns `None` for a missing profile or an unreachable destination.
+    pub fn query_distance(&self, profile: P, from: u32, to: u32) -> Option<f32> { self.query_with(profile, from, to, |_, _, _, result| result.distance) }
+
+    fn query_with<R>(&self, profile: P, from: u32, to: u32, finish: impl FnOnce(&Cch, &ProfileData, &Query, &QueryResult) -> R) -> Option<R> {
         let current = self.data.load();
         let profile_data = current.profiles.get(&profile)?;
         QUERY_BUFFER.with(|q| {
@@ -238,8 +249,7 @@ impl<P: ProfileId> CchEngine<P> {
             }
             let profile_data = profile_data.read();
             let result = current.cch.query(&mut server, &profile_data.weights, from, to)?;
-            let path = current.cch.query_path(&server, &profile_data.shortcuts, &result);
-            Some(PathResult { distance: result.distance, path })
+            Some(finish(&current.cch, &profile_data, &server, &result))
         })
     }
 }
@@ -317,9 +327,7 @@ impl Cch {
     pub fn recustomize_profile(&self, profile: &mut ProfileData, new_weights: &[f32]) {
         profile.input_weights.clear();
         profile.input_weights.extend_from_slice(new_weights);
-        let (weights, shortcuts) = self.customize(&self.weight_map, &self.scheduler, &profile.input_weights);
-        profile.weights = weights;
-        profile.shortcuts = shortcuts;
+        self.customize_into(&self.weight_map, &self.scheduler, &profile.input_weights, &mut profile.weights, &mut profile.shortcuts);
     }
 
     /// Applies a partial metric update to an owned profile in place.
@@ -338,21 +346,24 @@ impl Cch {
     /// Returns the lowest rank affected by the changes, which serves as the starting
     /// point for a partial topology `recontract`.
     pub fn update_order<G: CchGraph + Sync>(&mut self, graph: &G, modified_old_nodes: &[u32], new_nodes: &[u32]) -> u32 {
-        let old_num = self.ranks.len();
-        let new_num = graph.num_nodes();
+        Self::extend_order(&mut self.ranks, &mut self.order, graph.num_nodes(), modified_old_nodes, new_nodes)
+    }
 
-        self.ranks.resize(new_num, 0);
-        self.order.resize(new_num, 0);
+    fn extend_order(ranks: &mut Vec<u32>, order: &mut Vec<u32>, new_num: usize, modified_old_nodes: &[u32], new_nodes: &[u32]) -> u32 {
+        let old_num = ranks.len();
+
+        ranks.resize(new_num, 0);
+        order.resize(new_num, 0);
 
         for (i, &u) in new_nodes.iter().enumerate() {
             let rank = (old_num + i) as u32;
-            self.ranks[u as usize] = rank;
-            self.order[rank as usize] = u;
+            ranks[u as usize] = rank;
+            order[rank as usize] = u;
         }
 
         let mut min_dirty_rank = old_num as u32;
         for &u in modified_old_nodes {
-            let r = self.ranks[u as usize];
+            let r = ranks[u as usize];
             if r < min_dirty_rank {
                 min_dirty_rank = r;
             }

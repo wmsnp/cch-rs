@@ -34,6 +34,26 @@ pub fn bench_cch_pipeline(c: &mut Criterion) {
         b.iter(|| engine.query_path(black_box(TEST_PROFILE), black_box(start_node), black_box(end_node)));
     });
 
+    group.bench_function("Query_Distance", |b| {
+        b.iter(|| engine.query_distance(black_box(TEST_PROFILE), black_box(start_node), black_box(end_node)));
+    });
+
+    let pairs: Vec<_> = (0..256).map(|i| (((i * 104_729) % graph.num_nodes()) as u32, ((i * 13_007 + 97) % graph.num_nodes()) as u32)).collect();
+    for (name, with_path) in [("Query_Distance_Spread", false), ("Query_Path_Spread", true)] {
+        let mut iteration = 0;
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let (from, to) = pairs[iteration % pairs.len()];
+                iteration += 1;
+                if with_path {
+                    black_box(engine.query_path(black_box(TEST_PROFILE), black_box(from), black_box(to)));
+                } else {
+                    black_box(engine.query_distance(black_box(TEST_PROFILE), black_box(from), black_box(to)));
+                }
+            });
+        });
+    }
+
     let mut modified_weights = graph.weights.clone();
     if let Some(w) = modified_weights.first_mut() {
         *w += 10.0;
@@ -60,11 +80,53 @@ pub fn bench_cch_pipeline(c: &mut Criterion) {
         });
     });
 
-    let modified_old_nodes = vec![100, 500, 2000, 5000];
-    let new_nodes: Vec<u32> = Vec::new();
+    for (name, close_reopen) in [("Partial_Single_Edge_Spread", false), ("Partial_Single_Edge_Close_Reopen", true)] {
+        let mut iteration = 0usize;
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let edge = (iteration % 256 * 104_729) % graph.num_edges();
+                let alternate = iteration / 256 % 2 == 0;
+                let base = graph.weights[edge];
+                let weight = if close_reopen {
+                    if alternate { f32::INFINITY } else { base }
+                } else {
+                    base + if alternate { 10.0 } else { 11.0 }
+                };
+                iteration += 1;
+                partial_engine.update_weights_partial(black_box(TEST_PROFILE), black_box(&[(edge, weight)]));
+            });
+        });
+    }
+
+    let mut changed = DimacsGraph {
+        first_out: graph.first_out.clone(),
+        head: graph.head.clone(),
+        weights: graph.weights.clone(),
+        xs: graph.xs.clone(),
+        ys: graph.ys.clone(),
+    };
+    changed.head[0] = (graph.head[0] + 1) % graph.num_nodes() as u32;
+    let modified_old_nodes = [0, graph.head[0], changed.head[0]];
+    let mut topology_toggle = false;
+
+    let original = engine.data.load_full();
+    let start_rank = modified_old_nodes.iter().map(|&u| original.cch.ranks[u as usize]).min().unwrap();
+    group.bench_function("Contraction_Suffix", |b| {
+        b.iter(|| original.cch.recontract(black_box(&changed), black_box(start_rank), &original.cch.topology));
+    });
 
     group.bench_function("Incremental_Topology_Update", |b| {
-        b.iter(|| engine.update_topology(black_box(&graph), black_box(&modified_old_nodes), black_box(&new_nodes), black_box(profile_weights_ref)));
+        ittapi::resume();
+        b.iter(|| {
+            topology_toggle = !topology_toggle;
+            engine.update_topology(
+                black_box(if topology_toggle { &changed } else { &graph }),
+                black_box(&modified_old_nodes),
+                &[],
+                black_box(profile_weights_ref),
+            );
+        });
+        ittapi::pause();
     });
 
     group.finish();

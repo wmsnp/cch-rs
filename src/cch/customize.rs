@@ -4,8 +4,8 @@
 //! takes a specific set of edge weights (e.g., travel times for a specific vehicle profile)
 //! and propagates them through the shortcut arcs.
 //!
-//! This phase is heavily optimized and parallelized using `rayon`. It utilizes a lock-free
-//! approach with atomic spin-locks (`AtomicBool`) and thread-local workspaces to evaluate
+//! This phase is parallelized using `rayon`. It uses atomic spin-locks (`AtomicBool`)
+//! and reusable thread-local workspaces to evaluate
 //! the elimination tree levels concurrently.
 
 use std::cell::RefCell;
@@ -19,6 +19,8 @@ use crate::cch::contract::Topology;
 use crate::cch::{Cch, CchGraph};
 
 thread_local! {
+    static PARTIAL_QUEUE: RefCell<MinArcQueue> = RefCell::default();
+    static FULL_BUFFER: RefCell<(Vec<WeightPair>, Vec<AtomicBool>)> = const { RefCell::new((Vec::new(), Vec::new())) };
     static WORKSPACE: RefCell<Vec<WeightPair>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -89,18 +91,12 @@ impl<T> RawSlice<T> {
     unsafe fn get(self, i: usize) -> *mut T { unsafe { self.0.add(i) } }
 }
 
+#[derive(Default)]
 struct MinArcQueue {
     heap: BinaryHeap<Reverse<u32>>,
     queued: Vec<bool>,
 }
 impl MinArcQueue {
-    fn new(arc_count: usize) -> Self {
-        Self {
-            heap: BinaryHeap::new(),
-            queued: vec![false; arc_count],
-        }
-    }
-
     fn push(&mut self, arc: u32) {
         let slot = &mut self.queued[arc as usize];
         if !*slot {
@@ -122,6 +118,7 @@ pub struct PartialUpdateContext {
     tail: Vec<u32>,
     first_in: Vec<u32>,
     in_arc: Vec<u32>,
+    in_tail: Vec<u32>,
     up_first: Vec<u32>,
     up_src: Vec<u32>,
     down_first: Vec<u32>,
@@ -144,6 +141,7 @@ impl PartialUpdateContext {
             next_in[v as usize] += 1;
         });
 
+        let in_tail = in_arc.iter().map(|&arc| tail[arc as usize]).collect();
         let (up_first, up_src) = Self::build_source_index(&mapper.up_map, arc_count);
         let (down_first, down_src) = Self::build_source_index(&mapper.down_map, arc_count);
 
@@ -151,6 +149,7 @@ impl PartialUpdateContext {
             tail,
             first_in,
             in_arc,
+            in_tail,
             up_first,
             up_src,
             down_first,
@@ -171,12 +170,23 @@ impl PartialUpdateContext {
     }
 
     #[inline(always)]
-    fn intersect_by<K: Ord, F: FnMut(usize, usize)>(n1: usize, n2: usize, mut k1: impl FnMut(usize) -> K, mut k2: impl FnMut(usize) -> K, mut f: F) {
+    fn skip_below(values: &[u32], target: u32) -> usize {
+        // values[0] < target has already been established.
+        let (mut start, mut end) = (1, 1);
+        while end < values.len() && values[end] < target {
+            start = end + 1;
+            end *= 2;
+        }
+        start + values[start..end.min(values.len())].partition_point(|&v| v < target)
+    }
+
+    #[inline(always)]
+    fn intersect(a: &[u32], b: &[u32], mut f: impl FnMut(usize, usize)) {
         let (mut i, mut j) = (0, 0);
-        while i < n1 && j < n2 {
-            match k1(i).cmp(&k2(j)) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Less => i += Self::skip_below(&a[i..], b[j]),
+                std::cmp::Ordering::Greater => j += Self::skip_below(&b[j..], a[i]),
                 std::cmp::Ordering::Equal => {
                     f(i, j);
                     i += 1;
@@ -186,40 +196,40 @@ impl PartialUpdateContext {
         }
     }
 
+    #[inline(always)]
+    fn match_subset(a: &[u32], b: &[u32], mut f: impl FnMut(usize, usize)) {
+        let mut j = 0;
+        for (i, &v) in a.iter().enumerate() {
+            if b[j] < v {
+                j += Self::skip_below(&b[j..], v);
+            }
+            f(i, j);
+            j += 1;
+        }
+    }
+
     pub fn for_each_upper<F: FnMut(u32, u32, u32)>(&self, topo: &Topology, arc: u32, mut f: F) {
         let (x, y) = (self.tail[arc as usize] as usize, topo.head[arc as usize] as usize);
         let (xo, yo) = (arc as usize + 1, topo.first_out[y] as usize);
-        Self::intersect_by(
-            (topo.first_out[x + 1] as usize).saturating_sub(xo),
-            (topo.first_out[y + 1] as usize).saturating_sub(yo),
-            |i| topo.head[xo + i],
-            |j| topo.head[yo + j],
-            |i, j| f(arc, (xo + i) as u32, (yo + j) as u32),
-        );
+        Self::match_subset(&topo.head[xo..topo.first_out[x + 1] as usize], &topo.head[yo..topo.first_out[y + 1] as usize], |i, j| {
+            f(arc, (xo + i) as u32, (yo + j) as u32)
+        });
     }
 
     pub fn for_each_intermediate<F: FnMut(u32, u32, u32)>(&self, topo: &Topology, arc: u32, mut f: F) {
         let (x, y) = (self.tail[arc as usize] as usize, topo.head[arc as usize] as usize);
         let (xo, yo) = (topo.first_out[x] as usize, self.first_in[y] as usize);
-        Self::intersect_by(
-            (arc as usize).saturating_sub(xo),
-            (self.first_in[y + 1] as usize).saturating_sub(yo),
-            |i| topo.head[xo + i],
-            |j| self.tail[self.in_arc[yo + j] as usize],
-            |i, j| f((xo + i) as u32, arc, self.in_arc[yo + j]),
-        );
+        Self::match_subset(&topo.head[xo..arc as usize], &self.in_tail[yo..self.first_in[y + 1] as usize], |i, j| {
+            f((xo + i) as u32, arc, self.in_arc[yo + j])
+        });
     }
 
     pub fn for_each_lower<F: FnMut(u32, u32, u32)>(&self, topo: &Topology, arc: u32, mut f: F) {
         let (x, y) = (self.tail[arc as usize] as usize, topo.head[arc as usize] as usize);
         let (xo, yo) = (self.first_in[x] as usize, self.first_in[y] as usize);
-        Self::intersect_by(
-            (self.first_in[x + 1] as usize).saturating_sub(xo),
-            (self.first_in[y + 1] as usize).saturating_sub(yo),
-            |i| self.tail[self.in_arc[xo + i] as usize],
-            |j| self.tail[self.in_arc[yo + j] as usize],
-            |i, j| f(self.in_arc[xo + i], self.in_arc[yo + j], arc),
-        );
+        Self::intersect(&self.in_tail[xo..self.first_in[x + 1] as usize], &self.in_tail[yo..self.first_in[y + 1] as usize], |i, j| {
+            f(self.in_arc[xo + i], self.in_arc[yo + j], arc)
+        });
     }
 }
 
@@ -245,6 +255,7 @@ impl Cch {
         pair
     }
 
+    #[inline]
     fn recompute_arc(&self, ctx: &PartialUpdateContext, input_weights: &[f32], weights: &mut Weights, shortcuts: &mut Shortcuts, arc: u32) -> WeightPair {
         let mut pair = self.initial_arc_weight(ctx, input_weights, arc);
         let mut middle = WitnessPair { up: u32::MAX, down: u32::MAX };
@@ -274,40 +285,50 @@ impl Cch {
     }
 
     pub fn customize(&self, mapper: &WeightMap, scheduler: &[Vec<u32>], original_weights: &[f32]) -> (Weights, Shortcuts) {
-        let num_arcs = self.topology.head.len();
-        let mut weights = vec![WeightPair::INFINITY; num_arcs];
-        let mut middles = vec![WitnessPair { up: u32::MAX, down: u32::MAX }; num_arcs];
+        let mut weights = Weights { up: Vec::new(), down: Vec::new() };
+        let mut shortcuts = Shortcuts { middles: Vec::new() };
+        self.customize_into(mapper, scheduler, original_weights, &mut weights, &mut shortcuts);
+        (weights, shortcuts)
+    }
 
-        let weights_ptr = RawSlice(weights.as_mut_ptr());
-        let witness_ptr = RawSlice(middles.as_mut_ptr());
+    pub(super) fn customize_into(&self, mapper: &WeightMap, scheduler: &[Vec<u32>], original_weights: &[f32], out: &mut Weights, shortcuts: &mut Shortcuts) {
+        FULL_BUFFER.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (weights, locks) = &mut *scratch;
+            let num_arcs = self.topology.head.len();
+            weights.resize(num_arcs, WeightPair::INFINITY);
+            weights.fill(WeightPair::INFINITY);
+            shortcuts.middles.resize(num_arcs, WitnessPair { up: u32::MAX, down: u32::MAX });
+            shortcuts.middles.fill(WitnessPair { up: u32::MAX, down: u32::MAX });
 
-        original_weights.iter().enumerate().for_each(|(i, &weight)| unsafe {
-            let set_weight = |idx: u32, is_up: bool| {
-                if idx != u32::MAX {
-                    let p = &mut *weights_ptr.get(idx as usize);
-                    if is_up {
-                        p.up = p.up.min(weight);
-                    } else {
-                        p.down = p.down.min(weight);
+            let weights_ptr = RawSlice(weights.as_mut_ptr());
+            let witness_ptr = RawSlice(shortcuts.middles.as_mut_ptr());
+
+            original_weights.iter().enumerate().for_each(|(i, &weight)| unsafe {
+                let set_weight = |idx: u32, is_up: bool| {
+                    if idx != u32::MAX {
+                        let p = &mut *weights_ptr.get(idx as usize);
+                        if is_up {
+                            p.up = p.up.min(weight);
+                        } else {
+                            p.down = p.down.min(weight);
+                        }
                     }
-                }
-            };
-            set_weight(mapper.up_map[i], true);
-            set_weight(mapper.down_map[i], false);
+                };
+                set_weight(mapper.up_map[i], true);
+                set_weight(mapper.down_map[i], false);
+            });
+
+            let num_nodes = self.ranks.len();
+            locks.resize_with(num_nodes, || AtomicBool::new(false));
+
+            scheduler.iter().for_each(|l| l.par_iter().for_each(|&u| self.relax_node(u, weights_ptr, witness_ptr, &locks)));
+
+            out.up.clear();
+            out.up.extend(weights.iter().map(|w| w.up));
+            out.down.clear();
+            out.down.extend(weights.iter().map(|w| w.down));
         });
-
-        let num_nodes = self.ranks.len();
-        let locks: Vec<AtomicBool> = (0..num_nodes).map(|_| AtomicBool::new(false)).collect();
-
-        scheduler.iter().for_each(|l| l.par_iter().for_each(|&u| self.relax_node(u, weights_ptr, witness_ptr, &locks)));
-
-        (
-            Weights {
-                up: weights.iter().map(|w| w.up).collect(),
-                down: weights.iter().map(|w| w.down).collect(),
-            },
-            Shortcuts { middles },
-        )
     }
 
     pub fn customize_partial(&self, mapper: &WeightMap, ctx: &PartialUpdateContext, input_weights: &mut [f32], weights: &mut Weights, shortcuts: &mut Shortcuts, updates: &[(usize, f32)]) {
@@ -315,55 +336,59 @@ impl Cch {
             return;
         }
 
-        let mut queue = MinArcQueue::new(self.topology.head.len());
-        updates.iter().for_each(|&(edge_idx, new_weight)| {
-            assert!(edge_idx < input_weights.len(), "Input edge index {edge_idx} out of bounds");
-            input_weights[edge_idx] = new_weight;
+        PARTIAL_QUEUE.with(|cell| {
+            let mut queue = cell.borrow_mut();
+            // pop() clears each marker; only newly added slots need initialization.
+            queue.queued.resize(self.topology.head.len(), false);
+            updates.iter().for_each(|&(edge_idx, new_weight)| {
+                assert!(edge_idx < input_weights.len(), "Input edge index {edge_idx} out of bounds");
+                input_weights[edge_idx] = new_weight;
 
-            let up_arc = mapper.up_map[edge_idx];
-            if up_arc != u32::MAX {
-                queue.push(up_arc);
-            }
+                let up_arc = mapper.up_map[edge_idx];
+                if up_arc != u32::MAX {
+                    queue.push(up_arc);
+                }
 
-            let down_arc = mapper.down_map[edge_idx];
-            if down_arc != u32::MAX {
-                queue.push(down_arc);
+                let down_arc = mapper.down_map[edge_idx];
+                if down_arc != u32::MAX {
+                    queue.push(down_arc);
+                }
+            });
+
+            while let Some(arc) = queue.pop() {
+                let old_up = weights.up[arc as usize];
+                let old_down = weights.down[arc as usize];
+                let new_pair = self.recompute_arc(ctx, input_weights, weights, shortcuts, arc);
+
+                let up_changed = old_up != new_pair.up;
+                let down_changed = old_down != new_pair.down;
+                if !up_changed && !down_changed {
+                    continue;
+                }
+
+                ctx.for_each_intermediate(&self.topology, arc, |bottom_arc, _, top_arc| {
+                    let bottom = bottom_arc as usize;
+                    let top = top_arc as usize;
+                    let witness = ctx.tail[bottom];
+                    if up_changed && (shortcuts.middles[top].up == witness || weights.down[bottom] + new_pair.up < weights.up[top])
+                        || down_changed && (shortcuts.middles[top].down == witness || weights.up[bottom] + new_pair.down < weights.down[top])
+                    {
+                        queue.push(top_arc);
+                    }
+                });
+
+                ctx.for_each_upper(&self.topology, arc, |_, mid_arc, top_arc| {
+                    let mid = mid_arc as usize;
+                    let top = top_arc as usize;
+                    let witness = ctx.tail[arc as usize];
+                    if down_changed && (shortcuts.middles[top].up == witness || weights.up[mid] + new_pair.down < weights.up[top])
+                        || up_changed && (shortcuts.middles[top].down == witness || weights.down[mid] + new_pair.up < weights.down[top])
+                    {
+                        queue.push(top_arc);
+                    }
+                });
             }
         });
-
-        while let Some(arc) = queue.pop() {
-            let old_up = weights.up[arc as usize];
-            let old_down = weights.down[arc as usize];
-            let new_pair = self.recompute_arc(ctx, input_weights, weights, shortcuts, arc);
-
-            if old_up == new_pair.up && old_down == new_pair.down {
-                continue;
-            }
-
-            ctx.for_each_intermediate(&self.topology, arc, |bottom_arc, _, top_arc| {
-                let bottom = bottom_arc as usize;
-                let top = top_arc as usize;
-                if weights.down[bottom] + old_up == weights.up[top]
-                    || weights.up[bottom] + old_down == weights.down[top]
-                    || weights.down[bottom] + new_pair.up < weights.up[top]
-                    || weights.up[bottom] + new_pair.down < weights.down[top]
-                {
-                    queue.push(top_arc);
-                }
-            });
-
-            ctx.for_each_upper(&self.topology, arc, |_, mid_arc, top_arc| {
-                let mid = mid_arc as usize;
-                let top = top_arc as usize;
-                if weights.up[mid] + old_down == weights.up[top]
-                    || weights.down[mid] + old_up == weights.down[top]
-                    || weights.up[mid] + new_pair.down < weights.up[top]
-                    || weights.down[mid] + new_pair.up < weights.down[top]
-                {
-                    queue.push(top_arc);
-                }
-            });
-        }
 
         #[cfg(debug_assertions)]
         {
@@ -381,16 +406,20 @@ impl Cch {
 
     #[inline(always)]
     fn relax_node(&self, u: u32, weights_ptr: RawSlice<WeightPair>, witnesses_ptr: RawSlice<WitnessPair>, locks: &[AtomicBool]) {
+        let u_rng = unsafe { self.topology.get_range(u as usize) };
+        if u_rng.len() < 2 {
+            return;
+        }
         WORKSPACE.with(|cell| {
             let mut ws = cell.borrow_mut();
             self.ensure_workspace_size(&mut ws, self.ranks.len());
 
             unsafe {
                 let ws_ptr = ws.as_mut_ptr();
-                let u_rng = self.topology.get_range(u as usize);
                 u_rng.clone().for_each(|arc| *ws_ptr.add(self.topology.get_head(arc)) = *weights_ptr.get(arc));
 
-                for uv_arc in u_rng.clone() {
+                // The highest neighbor has no later neighbor to form an upper triangle.
+                for uv_arc in u_rng.start..u_rng.end - 1 {
                     let v = self.topology.get_head(uv_arc);
                     let uv_pair = *ws_ptr.add(v);
                     if uv_pair.is_infinite() {

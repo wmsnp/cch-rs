@@ -3,14 +3,10 @@
 //! This module performs the topology-only contraction phase. It determines which shortcut
 //! edges need to be added to the graph based on the node ordering.
 //!
-//! It features a standard parallelized `contract` method, as well as a highly optimized
-//! `recontract` method. The `recontract` method allows the engine to update the hierarchy
-//! when small structural changes occur (e.g., a road closure) without needing to recompute
-//! the entire graph from scratch.
+//! Full and partial contraction share the same suffix contraction pass. Partial updates
+//! preserve the unchanged CSR prefix and only allocate mutable adjacency lists for the suffix.
 
 use std::ops::Range;
-
-use rayon::prelude::*;
 
 use crate::cch::{Cch, CchGraph};
 
@@ -22,16 +18,6 @@ pub struct Topology {
 }
 
 impl Topology {
-    fn from_nodes(nodes: Vec<ContractionNode>, etree: Vec<Option<u32>>) -> Self {
-        let mut first_out = Vec::with_capacity(nodes.len() + 1);
-        let mut head = Vec::with_capacity(nodes.iter().map(|n| n.edges.len()).sum());
-        first_out.push(0);
-        for node in nodes {
-            head.extend_from_slice(&node.edges);
-            first_out.push(head.len() as u32);
-        }
-        Self { first_out, head, etree }
-    }
     pub fn build_scheduler(&self) -> Vec<Vec<u32>> {
         let n = self.etree.len();
         let mut depths = vec![0; n];
@@ -72,24 +58,26 @@ impl Topology {
     pub unsafe fn get_head(&self, edge_id: usize) -> usize { unsafe { *self.head.get_unchecked(edge_id) as usize } }
 }
 
-#[derive(Debug, Default)]
-struct ContractionNode {
-    edges: Vec<u32>,
-}
-
 impl Cch {
-    fn internal_contract(mut nodes: Vec<ContractionNode>, mut etree: Vec<Option<u32>>, start_rank: usize) -> Topology {
-        for i in start_rank..nodes.len() {
-            nodes[i].edges.sort_unstable();
-            nodes[i].edges.dedup();
+    fn internal_contract(mut nodes: Vec<Vec<u32>>, mut topology: Topology) -> Topology {
+        let start_rank = topology.etree.len();
+        for i in 0..nodes.len() {
+            nodes[i].sort_unstable();
+            nodes[i].dedup();
 
-            if let Some(&lowest) = nodes[i].edges.first() {
-                etree[i] = Some(lowest);
-                let suffix = nodes[i].edges[1..].to_vec();
-                nodes[lowest as usize].edges.extend_from_slice(&suffix);
+            let parent = nodes[i].first().copied();
+            topology.etree.push(parent);
+            if let Some(lowest) = parent {
+                let (lower, upper) = nodes.split_at_mut(lowest as usize - start_rank);
+                upper[0].extend_from_slice(&lower[i][1..]);
             }
         }
-        Topology::from_nodes(nodes, etree)
+        topology.head.reserve_exact(nodes.iter().map(Vec::len).sum());
+        for edges in nodes {
+            topology.head.extend_from_slice(&edges);
+            topology.first_out.push(topology.head.len() as u32);
+        }
+        topology
     }
 
     pub fn contract<G: CchGraph + Sync>(ranks: &[u32], graph: &G) -> Topology {
@@ -108,21 +96,30 @@ impl Cch {
             }
         }
 
-        let nodes: Vec<ContractionNode> = up_edges.into_par_iter().map(|edges| ContractionNode { edges }).collect();
-        let etree = vec![None; n];
-        Self::internal_contract(nodes, etree, 0)
+        let mut first_out = Vec::with_capacity(n + 1);
+        first_out.push(0);
+        Self::internal_contract(
+            up_edges,
+            Topology {
+                first_out,
+                head: Vec::new(),
+                etree: Vec::with_capacity(n),
+            },
+        )
     }
 
-    pub fn recontract<G: CchGraph + Sync>(&self, graph: &G, start_rank: u32, old: &Topology) -> Topology {
+    pub fn recontract<G: CchGraph + Sync>(&self, graph: &G, start_rank: u32, old: &Topology) -> Topology { Self::contract_suffix(&self.ranks, graph, start_rank, old) }
+
+    pub(super) fn contract_suffix<G: CchGraph + Sync>(ranks: &[u32], graph: &G, start_rank: u32, old: &Topology) -> Topology {
         let n = graph.num_nodes();
         let start_r = start_rank as usize;
 
         let mut new_up_edges = vec![vec![]; n - start_r];
 
         for u in 0..n {
-            let u_r = self.ranks[u] as usize;
+            let u_r = ranks[u] as usize;
             for v in graph.neighbors(u as u32) {
-                let v_r = self.ranks[v as usize] as usize;
+                let v_r = ranks[v as usize] as usize;
                 if u_r < v_r && u_r >= start_r {
                     new_up_edges[u_r - start_r].push(v_r as u32);
                 } else if v_r < u_r && v_r >= start_r {
@@ -130,24 +127,21 @@ impl Cch {
                 }
             }
         }
-        let mut nodes: Vec<ContractionNode> = (0..start_r)
-            .into_par_iter()
-            .map(|r| ContractionNode {
-                edges: old.head[unsafe { old.get_range(r) }].to_vec(),
-            })
-            .chain(new_up_edges.into_par_iter().map(|edges| ContractionNode { edges }))
-            .collect();
-        let etree = old.etree.clone();
-        let (low, high) = nodes.split_at_mut(start_r);
-
-        for (r, node) in low.iter().enumerate() {
-            if let Some(parent) = etree[r].filter(|&p| p >= start_rank) {
-                let high_idx = (parent - start_rank) as usize;
-                if let Some((_, suffix)) = node.edges.split_first() {
-                    high[high_idx].edges.extend_from_slice(suffix);
-                }
+        for r in 0..start_r {
+            if let Some(parent) = old.etree[r].filter(|&p| p >= start_rank) {
+                let range = old.first_out[r] as usize + 1..old.first_out[r + 1] as usize;
+                new_up_edges[parent as usize - start_r].extend_from_slice(&old.head[range]);
             }
         }
-        Self::internal_contract(nodes, etree, start_r)
+
+        let mut prefix = Topology {
+            first_out: Vec::with_capacity(n + 1),
+            head: Vec::with_capacity(old.head.len()),
+            etree: Vec::with_capacity(n),
+        };
+        prefix.first_out.extend_from_slice(&old.first_out[..start_r + 1]);
+        prefix.head.extend_from_slice(&old.head[..old.first_out[start_r] as usize]);
+        prefix.etree.extend_from_slice(&old.etree[..start_r]);
+        Self::internal_contract(new_up_edges, prefix)
     }
 }

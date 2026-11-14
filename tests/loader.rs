@@ -30,7 +30,8 @@ impl DimacsLoader {
         let mut node_ids = Vec::new();
 
         let co_file = BufReader::new(File::open(co_path)?);
-        for line in co_file.lines().flatten() {
+        for line in co_file.lines() {
+            let line = line?;
             let p: Vec<&str> = line.split_whitespace().collect();
             if p.get(0) == Some(&"v") {
                 node_ids.push(p[1].parse::<u32>()?);
@@ -41,7 +42,8 @@ impl DimacsLoader {
 
         let mut temp_edges = Vec::new();
         let gr_file = BufReader::new(File::open(gr_path)?);
-        for line in gr_file.lines().flatten() {
+        for line in gr_file.lines() {
+            let line = line?;
             let p: Vec<&str> = line.split_whitespace().collect();
             if p.get(0) == Some(&"a") {
                 let u = p[1].parse::<u32>()?;
@@ -80,7 +82,7 @@ impl DimacsLoader {
             while let Some(edge) = edge_iter.peek() {
                 if edge.0 == u {
                     let (_, v, w) = edge_iter.next().unwrap();
-                    if !head.is_empty() && *head.last().unwrap() == v && u == u {
+                    if head.len() > first_out[u as usize] as usize && head.last() == Some(&v) {
                         let last_idx = weights.len() - 1;
                         if w < weights[last_idx] {
                             weights[last_idx] = w;

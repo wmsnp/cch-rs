@@ -7,7 +7,12 @@
 //! a Nested Dissection ordering. This produces significantly better contraction hierarchies
 //! than simple degree-based heuristics, especially for large, real-world road networks.
 
+use parking_lot::Mutex;
+
 use crate::cch::{Cch, CchGraph};
+
+// GKlib's native state is not safely reentrant in all builds. Lock only the METIS call.
+static METIS: Mutex<()> = Mutex::new(());
 
 impl Cch {
     pub fn get_metis_order<G: CchGraph>(graph: &G) -> Vec<u32> {
@@ -41,7 +46,8 @@ impl Cch {
         let mut nvtxs = n as metis_sys::idx_t;
 
         if !adjncy.is_empty() {
-            unsafe {
+            let _guard = METIS.lock();
+            let status = unsafe {
                 metis_sys::METIS_NodeND(
                     &mut nvtxs,
                     xadj.as_mut_ptr(),
@@ -50,8 +56,9 @@ impl Cch {
                     std::ptr::null_mut(),
                     perm.as_mut_ptr(),
                     iperm.as_mut_ptr(),
-                );
-            }
+                )
+            };
+            assert_eq!(status, metis_sys::rstatus_et_METIS_OK as i32, "METIS_NodeND failed");
         } else {
             return (0..n as u32).collect();
         }

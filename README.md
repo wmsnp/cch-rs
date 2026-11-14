@@ -9,7 +9,7 @@ A practical, high-performance **Customizable Contraction Hierarchy (CCH)** imple
 - **Batteries-Included Partitioning**: Built-in **METIS-based** separator decomposition (via `metis-sys`). No need for external graph processing tools or complex pre-processing pipelines.
 - **Dynamic Topology**: Supports both **full graph rebuilding** and **incremental topology updates**. Efficiently handle graph changes (adding nodes/edges) without complete re-computation.
 - **Stack Efficient**: Unlike many recursive separator-based CCH implementations that require massive stack sizes for large graphs, `cch-rs` is optimized for low stack overhead, making it stable on standard thread configurations.
-- **High Availability & Concurrency**: Built on `ArcSwap`, ensuring **wait-free** reads during updates. You can safely run queries on one thread while updating weights or topology on another, with zero downtime and consistent snapshots.
+- **Concurrent Queries & Updates**: `ArcSwap` publishes rebuilt topology atomically while queries retain their current topology. Per-profile read/write locks keep weights and paths consistent; weight updates can block queries to that profile.
 - **Fast Customization**: Update edge weights without rebuilding the contraction hierarchy structure.
 - **Incremental Weight Updates**: Apply sparse `(edge_index, new_weight)` changes with `update_weights_partial`, so single-edge or small-batch traffic changes do not require a full re-customization pass.
 - **High Performance**: 
@@ -49,7 +49,8 @@ fn main() {
     // 3. Initialize the Engine (automatically handles METIS ordering & contraction)
     let engine = CchEngine::new(&graph, &profile_weights);
 
-    // 4. Query a shortest path
+    // 4. Evaluate distance without constructing a path, or request the full path.
+    let distance = engine.query_distance("distance", start_node, end_node);
     if let Some(result) = engine.query_path("distance", start_node, end_node) {
         println!("Distance: {}, Path: {:?}", result.distance, result.path);
     }
@@ -109,16 +110,12 @@ Benchmarks below were run on `tests/data/USA-road-t.COL.gr` + `USA-road-d.COL.co
 
 | Operation | `cch-rs` | `RoutingKit` | Notes |
 | --- | ---: | ---: | --- |
-| Initialization | 1.3249 s | 2.4328 s | Includes ordering/build/first customization |
-| Single-pair query with path extraction | 20.368 us | 52.285 us | `cch-rs` uses Criterion estimate, RoutingKit uses benchmark average |
-| Full weight re-customization after one-edge change | 24.739 ms | 33.730 ms | Rebuilds metric/customization state after a weight change |
-| Partial single-edge customization | 6.630 us | 8.960 us | Incremental update for one modified arc |
-| Incremental topology update | 87.994 ms | N/A | Not provided by RoutingKit benchmark |
-
-`cch-rs` numbers come from `cargo bench --bench cch_bench -- --noplot` using the
-Criterion point estimate. `RoutingKit` numbers come from
-`.\benches\routingkit\build\routingkit_cch_bench.exe --gr tests\data\USA-road-t.COL.gr --co tests\data\USA-road-d.COL.co`
-using the reported `RESULT` averages.
+| Initialization | 1.4751 s | 2.7035 s | Includes ordering/build/first customization |
+| Single-pair distance query | 6.625 μs | 8.532 μs | Computes distance without path extraction |
+| Single-pair query with path extraction | 21.952 μs | 57.465 μs | Includes unpacking the original node path |
+| Full weight re-customization after one-edge change | 51.721 ms | 37.274 ms | Re-customizes all hierarchy weights |
+| Partial single-edge customization | 6.681 μs | 8.956 μs | Incremental update for original edge 0, with auxiliary indices prepared |
+| Incremental topology update | 84.281 ms | N/A | Alternates the destination of original edge 0; includes full profile customization |
 
 ## License
 
